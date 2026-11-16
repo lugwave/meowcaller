@@ -10,6 +10,7 @@ require (
 	github.com/pion/opus v0.1.0
 	github.com/pion/sctp v1.9.4
 	github.com/rs/zerolog v1.35.1
+	github.com/thesyncim/gopus v0.1.1
 	go.mau.fi/whatsmeow v0.0.0-20261017175727-b2b1e71d45e2
 	google.golang.org/protobuf v1.36.12
 )

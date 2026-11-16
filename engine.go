@@ -53,8 +53,12 @@ type engineCall struct {
 	creator types.JID // call-creator JID (for accept/relaylatency)
 	from    types.JID // the <call> "from" — where stanzas are addressed
 
-	direction         CallDirection
-	codec             AudioCodec   // audio codec for this call, selected from voip_settings (MLow default)
+	direction CallDirection
+	codec     AudioCodec // audio codec for this call, selected from voip_settings (MLow default)
+	// lugwave: wire is the codec THIS client negotiated (WithAudioCodec) and the
+	// media loop encodes and decodes. Fixed before the first stanza; codec above is
+	// only what the server's voip_settings said, and is logged, not used.
+	wire              AudioCodec
 	localVideo        bool         // this client is sending, or has requested to send, video
 	remoteVideo       bool         // the peer is sending video to this client
 	videoGate         bool         // outbound upgrade is waiting for peer acceptance
@@ -515,13 +519,14 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	}
 
 	callID := newCallID()
+	wire := e.wireCodecFor(AudioCodecRequest{CallID: callID, Peer: peerLID, Outbound: true}, opts.Video)
 	offer := signaling.BuildOffer(&signaling.OfferParams{
 		CallID:         callID,
 		To:             peerLID,
 		CallCreator:    self,
 		DeviceKeys:     deviceKeys,
 		PrivacyToken:   privacyToken,
-		Capability:     signaling.CapabilityOffer,
+		Capability:     offerCapabilityFor(wire),
 		DeviceIdentity: deviceIdentity,
 		Video:          opts.Video,
 	})
@@ -540,6 +545,7 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	m.creator = self
 	m.from = peerLID
 	m.direction = CallDirectionOutgoing
+	m.wire = wire
 	m.localVideo = opts.Video
 	m.remoteVideo = opts.Video
 	m.inviteSelfDevice = groupCallDevice{
@@ -557,7 +563,7 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	if err := cli.DangerousInternals().SendNode(ctx, offer); err != nil {
 		return nil, fmt.Errorf("send offer: %w", err)
 	}
-	e.c.log.Info().Str("call_id", callID).Bool("video", opts.Video).Msg("offer sent; media starts when the relay endpoint arrives")
+	e.c.log.Info().Str("call_id", callID).Bool("video", opts.Video).Str("audio_codec", wire.String()).Msg("offer sent; media starts when the relay endpoint arrives")
 	e.c.diag.Emit("meta", map[string]any{"event": "offer_sent", "call_id": callID, "peer_lid": peerLID.String(), "direction": "out", "video": opts.Video})
 	return call, nil
 }
@@ -645,6 +651,8 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 	}
 	codec, hasCodec := e.voipSettingsCodec(ev.Data, ev.CallID)
 	earlyMode := e.earlyModeFor(offer)
+	// lugwave: chosen before e.mu and before the preaccept, which already carries it.
+	wire := e.wireCodecFor(AudioCodecRequest{CallID: ev.CallID, Peer: peer}, isVideo)
 
 	e.mu.Lock()
 	m := e.entry(ev.CallID)
@@ -660,6 +668,7 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 	m.creator = ev.CallCreator
 	m.from = ev.From
 	m.direction = CallDirectionIncoming
+	m.wire = wire
 	m.localVideo = isVideo
 	m.remoteVideo = isVideo
 	m.inviteSelfDevice = groupCallDevice{
@@ -687,7 +696,7 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 	// Answer/Reject decision. It keeps the offer alive and joins the relay election while
 	// the integrator decides — even a call the user goes on to decline has usually already
 	// been preaccepted.
-	if err := e.sendPreaccept(ev.CallID, ev.From, ev.CallCreator, isVideo); err != nil {
+	if err := e.sendPreaccept(ev.CallID, ev.From, ev.CallCreator, isVideo, wire); err != nil {
 		e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Msg("preaccept failed")
 	}
 
@@ -760,20 +769,22 @@ func (e *engine) earlyModeFor(o Offer) EarlyMediaMode {
 // sendPreaccept sends the <preaccept> for an inbound call — a preparation step done
 // eagerly when the offer arrives (see onOffer), independent of the later Answer/Reject
 // decision. Video calls also advertise the H.264 decoder before the final accept.
-func (e *engine) sendPreaccept(callID string, to, creator types.JID, video bool) error {
-	pre := signaling.BuildPreaccept(
-		callID,
-		to,
-		creator,
-		e.c.wa.DangerousInternals().GenerateRequestID(),
-		[]string{"16000"},
-		video,
-	)
+func (e *engine) sendPreaccept(callID string, to, creator types.JID, video bool, wire AudioCodec) error {
+	pre := buildPreacceptFor(callID, to, creator, e.c.wa.DangerousInternals().GenerateRequestID(), video, wire)
 	if err := e.c.wa.DangerousInternals().SendNode(context.Background(), pre); err != nil {
 		return fmt.Errorf("send preaccept: %w", err)
 	}
-	e.c.log.Info().Str("call_id", callID).Msg("preaccepted (preparation; awaiting Answer/Reject)")
+	e.c.log.Info().Str("call_id", callID).Str("audio_codec", wire.String()).Msg("preaccepted (preparation; awaiting Answer/Reject)")
 	return nil
+}
+
+// buildPreacceptFor is the inbound <preaccept>. lugwave: an audio call on standard
+// Opus announces the capability without MLow; MLow and video calls are unchanged.
+func buildPreacceptFor(callID string, to, creator types.JID, wrapperID string, video bool, wire AudioCodec) waBinary.Node {
+	if wire == AudioCodecOpus && !video {
+		return signaling.BuildPreacceptWithCapability(callID, to, creator, wrapperID, []string{"16000"}, false, signaling.CapabilityStandardOpusPreaccept)
+	}
+	return signaling.BuildPreaccept(callID, to, creator, wrapperID, []string{"16000"}, video)
 }
 
 // answer accepts an inbound call: it marks the call to accept (the actual <accept> is
@@ -919,15 +930,11 @@ func (e *engine) sendAccept(callID string, to, creator types.JID) {
 		return
 	}
 	isVideo := m.localVideo || m.remoteVideo
+	wire := m.wire
 	m.acceptPending = false
 	e.mu.Unlock()
 
-	accept := signaling.BuildAccept(&signaling.AcceptParams{
-		CallID: callID, To: to, CallCreator: creator,
-		AudioRates: []string{"16000"},
-		Metadata:   waBinary.Attrs{"peer_abtest_bucket_id_list": "125208,94276"},
-		Video:      isVideo,
-	})
+	accept := signaling.BuildAccept(acceptParamsFor(callID, to, creator, isVideo, wire))
 	accept.Attrs["id"] = e.acceptRequestID()
 	// transmitCallNode is whatsmeow's SendNode (newEngine), the same call as before,
 	// through the engine's seam so a test can see the accept.
@@ -935,7 +942,7 @@ func (e *engine) sendAccept(callID string, to, creator types.JID) {
 		e.c.log.Error().Err(err).Str("call_id", callID).Msg("send accept failed")
 		return
 	}
-	e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Msg("accepted (after mute_v2)")
+	e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Str("audio_codec", wire.String()).Msg("accepted (after mute_v2)")
 
 	// The accept is on the wire; release any camera toggle that arrived early.
 	e.mu.Lock()
@@ -959,6 +966,25 @@ func (e *engine) sendAccept(callID string, to, creator types.JID) {
 			e.c.log.Warn().Err(err).Str("call_id", callID).Msg("deferred video orientation failed")
 		}
 	}
+}
+
+// acceptParamsFor is the callee <accept>. The MLow accept carries no capability, as
+// before ("capability+both-rates fails"; it goes out with one rate). lugwave: an audio
+// call on standard Opus carries the capability without MLow and the voip_settings
+// overlay that moves the peer's decoder off MLow — the capability alone only switches
+// the peer's encoder (whatsapp-rust PR #1050).
+func acceptParamsFor(callID string, to, creator types.JID, video bool, wire AudioCodec) *signaling.AcceptParams {
+	p := &signaling.AcceptParams{
+		CallID: callID, To: to, CallCreator: creator,
+		AudioRates: []string{"16000"},
+		Metadata:   waBinary.Attrs{"peer_abtest_bucket_id_list": "125208,94276"},
+		Video:      video,
+	}
+	if wire == AudioCodecOpus && !video {
+		p.Capability = append([]byte(nil), signaling.CapabilityStandardOpusOffer...)
+		p.VoipSettings = append([]byte(nil), signaling.StandardOpusVoipSettings...)
+	}
+	return p
 }
 
 // reject declines an inbound call.

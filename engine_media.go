@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/purpshell/meowcaller/diag"
-	"github.com/purpshell/meowcaller/mlow"
 	"github.com/purpshell/meowcaller/relay"
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/srtp"
@@ -293,9 +292,14 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	var txHold <-chan struct{}
 	earlyMode := EarlyMediaHoldAudio
 	var offerAt time.Time
+	wire := AudioCodecMlow
 	if mm := e.calls[callID]; mm != nil {
 		isGroup = mm.group
 		earlyMode, offerAt = mm.earlyMode, mm.offerAt
+		// lugwave: a group call always stays on MLow (WithAudioCodec).
+		if !mm.group {
+			wire = mm.wire
+		}
 		if mm.txRelease != nil && !mm.txReleased {
 			txHold = mm.txRelease
 		}
@@ -344,7 +348,11 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		"participant_id": selfParticipantID,
 	})
 
-	enc := mlow.NewMlowEncoder(mlow.WithLogger(log))
+	enc, err := newAudioEncoder(wire, log)
+	if err != nil {
+		return err
+	}
+	log.Info().Str("call_id", callID).Str("audio_codec", wire.String()).Msg("media audio codec")
 	e.mu.Lock()
 	m := e.calls[callID]
 	audioReceivers := (*participantReceiveRegistry)(nil)
@@ -360,9 +368,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			callKey,
 			selfLID,
 			peerLID,
-			func() participantAudioDecoder {
-				return mlow.NewMlowDecoder(mlow.WithLogger(log))
-			},
+			newAudioDecoderFactory(wire, log),
 			WithLogger(log),
 		)
 		if err != nil {

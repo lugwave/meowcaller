@@ -18,6 +18,8 @@ type config struct {
 	offerGate func(Offer) bool
 
 	earlyMedia func(Offer) EarlyMediaMode
+
+	audioCodec func(AudioCodecRequest) AudioCodec
 }
 
 func resolveConfig(opts []Option) config {
