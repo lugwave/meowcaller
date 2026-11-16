@@ -21,8 +21,10 @@ o `main` do upstream com **três camadas** por cima, cada uma em commits própri
    do código de vários relays e o lock que não fica preso depois de um panic
    (desde 16/10/2026), o áudio de saída da chamada recebida esperar o
    `Answer()` (desde 17/10/2026), o `recover()` na goroutine que o #50 sobe
-   (desde 30/10/2026) e o SRTCP de SSRC desconhecido logado em Debug, não
-   como falha de autenticação (desde 06/11/2026). Não são PRs do upstream — é
+   (desde 30/10/2026), o SRTCP de SSRC desconhecido logado em Debug, não
+   como falha de autenticação (desde 06/11/2026), e o Opus nativo nas
+   chamadas 1:1 de áudio, opcional e desligado por padrão (`WithAudioCodec`,
+   desde 16/11/2026). Não são PRs do upstream — é
    lógica escrita por nós, pequena, e a intenção é propô-la lá. **Aqui a
    lógica também muda.**
 
@@ -214,9 +216,10 @@ a medição e os riscos.
 | 9 | O áudio de saída da chamada recebida espera o `Answer()` (`WithInboundEarlyMedia`) | Lugwave | `0009-lugwave-audio-ate-atender.patch` |
 | 11 | `recover()` na goroutine do guarda do #50 | Lugwave | `0011-lugwave-recover-guarda-pr50.patch` |
 | 12 | SRTCP de um SSRC fora dos streams da chamada vai para Debug; o Warn fica para HMAC que não confere | Lugwave | `0012-lugwave-srtcp-ssrc-desconhecido.patch` |
+| 13 | Opus nativo nas chamadas 1:1 de áudio (`WithAudioCodec`): capability sem o índice 31, `voip_settings` no `<accept>` e gopus no lugar do MLow | Lugwave | `0013-lugwave-opus-nativo.patch` |
 
 As seções abaixo até "Por que não adotamos o hypermeow" são do 0003; o 0006, o
-0007, o 0008, o 0009, o 0011 e o 0012 estão nas seções seguintes a ele.
+0007, o 0008, o 0009, o 0011, o 0012 e o 0013 estão nas seções seguintes a ele.
 
 Aplica depois dos dois PRs (mexe no `engine.onAccept` e no `livecall.go`, que
 eles não tocam nesses pontos).
@@ -476,6 +479,96 @@ participante, e o mesmo pacote com `ssrc=1`).
 **Critério de saída:** quando o upstream separar os dois casos — vale propor lá,
 é uma mudança pequena e sem efeito em quem não lê o log.
 
+## 0013 — Opus nativo nas chamadas 1:1 de áudio (`WithAudioCodec`)
+
+### O que faz
+
+Uma opção nova, `WithAudioCodec(func(AudioCodecRequest) AudioCodec)`, escolhe por
+chamada 1:1 de áudio o codec que **este** aparelho negocia: `AudioCodecMlow` (o
+padrão, e o de toda chamada sem a opção) ou `AudioCodecOpus`, o Opus padrão do
+WhatsApp, no PT 120 com relógio RTP de 16 kHz e pacote de 60 ms. É o mesmo
+enquadramento RTP do MLow: timestamps, playout e cadência não mudam.
+
+A escolha é feita antes de sair a primeira stanza e vale para a chamada inteira
+(`engineCall.wire`). Com Opus:
+
+- o `<offer>` (originar) e o `<preaccept>` vão com a capability **sem o índice 31**
+  (`use_mlow_codec_v1`): o byte 5 do blob passa de `0xbb` para `0x3b`
+  (`signaling.CapabilityStandardOpusOffer`/`…Preaccept`);
+- o `<accept>` passa a levar a capability sem o índice 31 **e** o
+  `<voip_settings uncompressed="1">` com `use_mlow_codec_v1=false` e
+  `enable_48khz_rtp_clock=false` (`signaling.StandardOpusVoipSettings`). O `<accept>`
+  de MLow continua **sem** capability, como antes;
+- o laço de mídia troca o `MlowEncoder`/`MlowDecoder` por um encoder e um decoder
+  **gopus** (`thesyncim/gopus v0.1.1`, Go puro, a mesma versão que o CRM já usa na
+  ponte): 60 ms, 16 kHz, mono, VoIP, 24 kbps. O decoder nunca falha: pacote recusado
+  vira um quadro de silêncio, como no MLow, e aceita pacote de 120 ms.
+
+Grupo, link de chamada e vídeo **ficam sempre em MLow**, diga a opção o que disser:
+o codec do grupo é por participante, e o blob de vídeo sem MLow não foi validado.
+
+O campo `engineCall.codec`, que o upstream preenche a partir do `<voip_settings>` do
+servidor, continua só sendo logado. Este patch não o usa.
+
+### Por quê
+
+O CRM transcodifica cada quadro: Opus do navegador ⇆ PCM ⇆ MLOW. Medido em
+15/11/2026 (`golang:1.26`, `--cpus=1.5`, `GOMAXPROCS=1`, EPYC 9354P):
+
+| por quadro de 60 ms | tempo |
+| --- | ---: |
+| a ponte inteira hoje (`BenchmarkQuadroDaPonte` do CRM) | 6,40 ms ≈ 10,7% de um núcleo |
+| MLOW encode | 5,63 ms (3.852 alocações, 1,65 MB) |
+| MLOW decode | 0,16 ms |
+| Opus encode 60 ms (gopus) | 0,52 ms (1 alocação) |
+| Opus decode 60 ms (gopus) | 0,04 ms |
+
+Com Opus nativo a ponte cai para ~1,2 ms por quadro (~2% de um núcleo; a soma das
+partes medidas). O MLOW encode sozinho é ~86% do custo de hoje.
+
+O mecanismo vem do `oxidezap/whatsapp-rust` (MIT, só leitura, nunca dependência):
+`wacore/src/stanza/call.rs` (`CAPABILITY_INDEX_MLOW_V1 = 31`,
+`without_mlow_capability`, `standard_opus_voip_settings`) e
+`voip_control/signaling_plan.rs` (`build_answer_signaling`). Lá foi validado com
+chamada real Android ↔ CLI nos dois sentidos (PR #1050, 17/07/2026). A causa raiz que
+esse PR registra é a razão do `voip_settings`: limpar o bit troca só o **encoder** do
+Android, e o decoder dele só sai do MLow com o overlay no `<accept>`.
+
+A regra do cliente oficial, que o whatsapp-rust reproduz em
+`mlow_after_peer_capability`, é que o MLow só vale se o aparelho local **e** todo peer
+anunciam o índice 31. Quem o limpa leva a chamada inteira para o Opus, qualquer que
+seja o anúncio do outro lado.
+
+### Testes
+
+- `signaling/standard_opus_test.go`: os bytes dos dois blobs, a leitura do índice 31
+  (`CapabilityHasMlow`, inclusive blob truncado e de outra versão) e o preaccept com
+  blob escolhido;
+- `opus_codec_test.go`:
+  - o codec vai e volta a 60 ms;
+  - o payload Opus não é tomado por DTX/priming pela camada RTP;
+  - o decoder aceita pacote vazio, lixo e 120 ms;
+  - as fábricas escolhem o codec certo;
+  - a opção, o preaccept e o `<accept>` seguem o codec (o MLow igual a antes), e o
+    overlay é lido como Opus pelo `ParseVoipSettings`;
+  - uma chamada em Opus sobe a mídia contra o relay local e manda RTP de áudio.
+
+### Riscos conhecidos
+
+- **Nenhum teste diz que o WhatsApp aceita.** A prova de terceiros é só Android
+  recebendo. iPhone, Desktop e Web estão sem medição, e também a chamada **originada**
+  em Opus (o caminho de saída do whatsapp-rust só funcionou em 23/10/2026, #1098).
+- O `<accept>` do Opus leva capability, e o do MLow foi deixado sem ela de propósito
+  ("capability+both-rates fails"). Aqui ele vai com **uma** taxa só, como o do
+  whatsapp-rust, mas só a chamada real confirma.
+- Uma chamada 1:1 em Opus que vire grupo no meio continua decodificando Opus. O CRM
+  recusa grupo no portão (#46).
+
+### Critério de saída
+
+Sai quando o upstream tiver caminho de mídia Opus (issue #14). Validado com chamada
+real, vale propor lá: o dono já respondeu no #14 que há clientes que rejeitam MLow.
+
 ## Por que não adotamos o hypermeow
 
 Desde 06/09/2026 o meowcaller importa o hypermeow — um fork do whatsmeow, do
@@ -535,7 +628,8 @@ As tags são `lugwave-v0.0.N`, uma por topo que o CRM pinou, em ordem:
 | `lugwave-v0.0.5` | o topo de 17/10/2026 | release 1.50.20 do CRM (+ 0009, o áudio espera o `Answer()`) |
 | `lugwave-v0.0.6` | o topo de 23/10/2026 | PR #3646 do CRM (o whatsmeow sobe de 0722 para `b2b1e71`, o `main` de 17/10/2026; nenhum patch muda) |
 | `lugwave-v0.0.7` | o topo de 30/10/2026 | o CRM antes do 0012 (+ #50 e 0011, o ack de erro do `<accept>` na coexistência) |
-| `lugwave-v0.0.8` | o topo de 06/11/2026 | o CRM a partir deste topo (+ 0012, o SRTCP de SSRC desconhecido em Debug) |
+| `lugwave-v0.0.8` | o topo de 06/11/2026 | o CRM antes do 0013 (+ 0012, o SRTCP de SSRC desconhecido em Debug) |
+| `lugwave-v0.0.9` | o topo de 16/11/2026 | o CRM a partir deste topo (+ 0013, o Opus nativo por `WithAudioCodec`, desligado por padrão) |
 
 Fora da sequência, `lugwave-exp-audio-ate-atender-1` segura o topo da branch
 experimental `exp/segurar-audio-ate-atender`, que só a branch homônima do CRM

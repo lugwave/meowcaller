@@ -1,0 +1,969 @@
+From ff6e685b3bccd241817d6f8ac9f4d940eda9db4c Mon Sep 17 00:00:00 2001
+From: Luan Luciano <luanluciano93@gmail.com>
+Date: Mon, 16 Nov 2026 02:24:31 +0000
+Subject: [PATCH] =?UTF-8?q?lugwave:=20Opus=20nativo=20nas=20chamadas=201:1?=
+ =?UTF-8?q?=20de=20=C3=A1udio=20(WithAudioCodec)=20=E2=80=94=20a=20capabil?=
+ =?UTF-8?q?ity=20sem=20o=20=C3=ADndice=2031,=20o=20voip=5Fsettings=20no=20?=
+ =?UTF-8?q?accept=20e=20o=20gopus=20no=20lugar=20do=20MLow?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Uma opção nova, WithAudioCodec, escolhe por chamada 1:1 de áudio o codec que
+este aparelho negocia. O padrão é MLow, o de toda chamada sem a opção, e com
+ele as stanzas e a mídia ficam byte a byte como antes. Com AudioCodecOpus:
+
+- o <offer> e o <preaccept> vão com a capability sem o índice 31
+  (use_mlow_codec_v1): o byte 5 passa de 0xbb para 0x3b;
+- o <accept> leva essa capability e o <voip_settings uncompressed="1"> com
+  use_mlow_codec_v1=false e enable_48khz_rtp_clock=false, que é o que tira
+  do MLow o decoder do peer (só o bit troca apenas o encoder dele);
+- o laço de mídia usa encoder e decoder gopus (Go puro, v0.1.1, a mesma do
+  CRM) de 60 ms a 16 kHz no mesmo PT 120 e relógio de 16 kHz do MLow.
+
+Grupo, link de chamada e vídeo ficam sempre em MLow. O mecanismo é o do
+oxidezap/whatsapp-rust (MIT, só leitura), validado lá com chamada real
+Android nos dois sentidos (PR #1050).
+
+Medido: o MLOW encode custa 5,6 ms por quadro de 60 ms e o Opus 0,5 ms; a
+ponte do CRM cairia de ~10,7% para ~2% de um núcleo por chamada.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ client.go                       |   3 +
+ codec.go                        |  53 +++++-
+ engine.go                       |  70 +++++---
+ engine_media.go                 |  16 +-
+ go.mod                          |   1 +
+ go.sum                          |   2 +
+ logging.go                      |   2 +
+ opus_codec.go                   | 123 ++++++++++++++
+ opus_codec_test.go              | 279 ++++++++++++++++++++++++++++++++
+ signaling/standard_opus.go      |  81 ++++++++++
+ signaling/standard_opus_test.go |  67 ++++++++
+ 11 files changed, 669 insertions(+), 28 deletions(-)
+ create mode 100644 opus_codec.go
+ create mode 100644 opus_codec_test.go
+ create mode 100644 signaling/standard_opus.go
+ create mode 100644 signaling/standard_opus_test.go
+
+diff --git a/client.go b/client.go
+index 08dbcce..0ad6c9d 100644
+--- a/client.go
++++ b/client.go
+@@ -28,6 +28,8 @@ type Client struct {
+ 
+ 	earlyMedia func(Offer) EarlyMediaMode
+ 
++	audioCodec func(AudioCodecRequest) AudioCodec
++
+ 	getGroupInfo func(context.Context, types.JID) (*types.GroupInfo, error)
+ 	ownGroupJIDs func() []types.JID
+ 
+@@ -59,6 +61,7 @@ func NewClient(wa *whatsmeow.Client, opts ...Option) *Client {
+ 		wa: wa, log: cfg.log, diag: cfg.diag,
+ 		offerGate:    cfg.offerGate,
+ 		earlyMedia:   cfg.earlyMedia,
++		audioCodec:   cfg.audioCodec,
+ 		getGroupInfo: wa.GetGroupInfo,
+ 		ownGroupJIDs: func() []types.JID {
+ 			return []types.JID{wa.Store.GetJID(), wa.Store.GetLID()}
+diff --git a/codec.go b/codec.go
+index 5cf8918..62391b8 100644
+--- a/codec.go
++++ b/codec.go
+@@ -1,6 +1,10 @@
+ package meowcaller
+ 
+-import "github.com/purpshell/meowcaller/signaling"
++import (
++	"go.mau.fi/whatsmeow/types"
++
++	"github.com/purpshell/meowcaller/signaling"
++)
+ 
+ // AudioCodec identifies the wire audio codec negotiated for a call. WhatsApp 1:1
+ // audio is carried in RTP payload type 120 regardless of codec; the codec itself
+@@ -33,3 +37,50 @@ func selectAudioCodec(vs *signaling.VoipSettings) AudioCodec {
+ 	}
+ 	return AudioCodecOpus
+ }
++
++// lugwave: the codec this client negotiates and puts on the wire.
++
++// AudioCodecRequest is what WithAudioCodec is told about a 1:1 audio call before
++// anything about it is sent.
++type AudioCodecRequest struct {
++	CallID string
++	// Peer is the other side: the call-creator of an inbound call, the callee of an
++	// outbound one.
++	Peer types.JID
++	// Outbound reports a call this client places (Client.Call).
++	Outbound bool
++}
++
++// WithAudioCodec chooses, per 1:1 audio call, the codec this client negotiates:
++// AudioCodecMlow (the default) or AudioCodecOpus, WhatsApp's standard Opus on PT 120
++// with a 16 kHz RTP clock and 60 ms packets. Opus is negotiated by clearing the MLow
++// capability (index 31) in the <offer>, <preaccept> and <accept>, plus the
++// voip_settings overlay in the <accept> that moves the peer's decoder off MLow. The
++// choice is fixed before any stanza goes out and holds for the whole call.
++//
++// fn runs on whatsmeow's event dispatch for inbound calls (after the offer gate) and
++// in Client.Call for outbound ones: keep it short. Group calls, call links and video
++// calls always stay on MLow; without this option every call does.
++func WithAudioCodec(fn func(AudioCodecRequest) AudioCodec) Option {
++	return func(c *config) { c.audioCodec = fn }
++}
++
++// wireCodecFor resolves WithAudioCodec for one 1:1 call. Video calls keep MLow: the
++// standard-Opus video blob is not validated here. Anything but AudioCodecOpus is MLow.
++func (e *engine) wireCodecFor(req AudioCodecRequest, video bool) AudioCodec {
++	if video || e == nil || e.c == nil || e.c.audioCodec == nil {
++		return AudioCodecMlow
++	}
++	if e.c.audioCodec(req) == AudioCodecOpus {
++		return AudioCodecOpus
++	}
++	return AudioCodecMlow
++}
++
++// offerCapabilityFor is the capability of an audio <offer>/<accept> for codec.
++func offerCapabilityFor(codec AudioCodec) []byte {
++	if codec == AudioCodecOpus {
++		return signaling.CapabilityStandardOpusOffer
++	}
++	return signaling.CapabilityOffer
++}
+diff --git a/engine.go b/engine.go
+index 83a648a..e4fba7c 100644
+--- a/engine.go
++++ b/engine.go
+@@ -53,8 +53,12 @@ type engineCall struct {
+ 	creator types.JID // call-creator JID (for accept/relaylatency)
+ 	from    types.JID // the <call> "from" — where stanzas are addressed
+ 
+-	direction         CallDirection
+-	codec             AudioCodec   // audio codec for this call, selected from voip_settings (MLow default)
++	direction CallDirection
++	codec     AudioCodec // audio codec for this call, selected from voip_settings (MLow default)
++	// lugwave: wire is the codec THIS client negotiated (WithAudioCodec) and the
++	// media loop encodes and decodes. Fixed before the first stanza; codec above is
++	// only what the server's voip_settings said, and is logged, not used.
++	wire              AudioCodec
+ 	localVideo        bool         // this client is sending, or has requested to send, video
+ 	remoteVideo       bool         // the peer is sending video to this client
+ 	videoGate         bool         // outbound upgrade is waiting for peer acceptance
+@@ -515,13 +519,14 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
+ 	}
+ 
+ 	callID := newCallID()
++	wire := e.wireCodecFor(AudioCodecRequest{CallID: callID, Peer: peerLID, Outbound: true}, opts.Video)
+ 	offer := signaling.BuildOffer(&signaling.OfferParams{
+ 		CallID:         callID,
+ 		To:             peerLID,
+ 		CallCreator:    self,
+ 		DeviceKeys:     deviceKeys,
+ 		PrivacyToken:   privacyToken,
+-		Capability:     signaling.CapabilityOffer,
++		Capability:     offerCapabilityFor(wire),
+ 		DeviceIdentity: deviceIdentity,
+ 		Video:          opts.Video,
+ 	})
+@@ -540,6 +545,7 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
+ 	m.creator = self
+ 	m.from = peerLID
+ 	m.direction = CallDirectionOutgoing
++	m.wire = wire
+ 	m.localVideo = opts.Video
+ 	m.remoteVideo = opts.Video
+ 	m.inviteSelfDevice = groupCallDevice{
+@@ -557,7 +563,7 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
+ 	if err := cli.DangerousInternals().SendNode(ctx, offer); err != nil {
+ 		return nil, fmt.Errorf("send offer: %w", err)
+ 	}
+-	e.c.log.Info().Str("call_id", callID).Bool("video", opts.Video).Msg("offer sent; media starts when the relay endpoint arrives")
++	e.c.log.Info().Str("call_id", callID).Bool("video", opts.Video).Str("audio_codec", wire.String()).Msg("offer sent; media starts when the relay endpoint arrives")
+ 	e.c.diag.Emit("meta", map[string]any{"event": "offer_sent", "call_id": callID, "peer_lid": peerLID.String(), "direction": "out", "video": opts.Video})
+ 	return call, nil
+ }
+@@ -645,6 +651,8 @@ func (e *engine) onOffer(ev *events.CallOffer) {
+ 	}
+ 	codec, hasCodec := e.voipSettingsCodec(ev.Data, ev.CallID)
+ 	earlyMode := e.earlyModeFor(offer)
++	// lugwave: chosen before e.mu and before the preaccept, which already carries it.
++	wire := e.wireCodecFor(AudioCodecRequest{CallID: ev.CallID, Peer: peer}, isVideo)
+ 
+ 	e.mu.Lock()
+ 	m := e.entry(ev.CallID)
+@@ -660,6 +668,7 @@ func (e *engine) onOffer(ev *events.CallOffer) {
+ 	m.creator = ev.CallCreator
+ 	m.from = ev.From
+ 	m.direction = CallDirectionIncoming
++	m.wire = wire
+ 	m.localVideo = isVideo
+ 	m.remoteVideo = isVideo
+ 	m.inviteSelfDevice = groupCallDevice{
+@@ -687,7 +696,7 @@ func (e *engine) onOffer(ev *events.CallOffer) {
+ 	// Answer/Reject decision. It keeps the offer alive and joins the relay election while
+ 	// the integrator decides — even a call the user goes on to decline has usually already
+ 	// been preaccepted.
+-	if err := e.sendPreaccept(ev.CallID, ev.From, ev.CallCreator, isVideo); err != nil {
++	if err := e.sendPreaccept(ev.CallID, ev.From, ev.CallCreator, isVideo, wire); err != nil {
+ 		e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Msg("preaccept failed")
+ 	}
+ 
+@@ -760,22 +769,24 @@ func (e *engine) earlyModeFor(o Offer) EarlyMediaMode {
+ // sendPreaccept sends the <preaccept> for an inbound call — a preparation step done
+ // eagerly when the offer arrives (see onOffer), independent of the later Answer/Reject
+ // decision. Video calls also advertise the H.264 decoder before the final accept.
+-func (e *engine) sendPreaccept(callID string, to, creator types.JID, video bool) error {
+-	pre := signaling.BuildPreaccept(
+-		callID,
+-		to,
+-		creator,
+-		e.c.wa.DangerousInternals().GenerateRequestID(),
+-		[]string{"16000"},
+-		video,
+-	)
++func (e *engine) sendPreaccept(callID string, to, creator types.JID, video bool, wire AudioCodec) error {
++	pre := buildPreacceptFor(callID, to, creator, e.c.wa.DangerousInternals().GenerateRequestID(), video, wire)
+ 	if err := e.c.wa.DangerousInternals().SendNode(context.Background(), pre); err != nil {
+ 		return fmt.Errorf("send preaccept: %w", err)
+ 	}
+-	e.c.log.Info().Str("call_id", callID).Msg("preaccepted (preparation; awaiting Answer/Reject)")
++	e.c.log.Info().Str("call_id", callID).Str("audio_codec", wire.String()).Msg("preaccepted (preparation; awaiting Answer/Reject)")
+ 	return nil
+ }
+ 
++// buildPreacceptFor is the inbound <preaccept>. lugwave: an audio call on standard
++// Opus announces the capability without MLow; MLow and video calls are unchanged.
++func buildPreacceptFor(callID string, to, creator types.JID, wrapperID string, video bool, wire AudioCodec) waBinary.Node {
++	if wire == AudioCodecOpus && !video {
++		return signaling.BuildPreacceptWithCapability(callID, to, creator, wrapperID, []string{"16000"}, false, signaling.CapabilityStandardOpusPreaccept)
++	}
++	return signaling.BuildPreaccept(callID, to, creator, wrapperID, []string{"16000"}, video)
++}
++
+ // answer accepts an inbound call: it marks the call to accept (the actual <accept> is
+ // deferred until the caller's <mute_v2>, which onCallRaw fires) and brings media up. The
+ // <preaccept> was already sent eagerly when the offer arrived, so Answer only commits to
+@@ -919,15 +930,11 @@ func (e *engine) sendAccept(callID string, to, creator types.JID) {
+ 		return
+ 	}
+ 	isVideo := m.localVideo || m.remoteVideo
++	wire := m.wire
+ 	m.acceptPending = false
+ 	e.mu.Unlock()
+ 
+-	accept := signaling.BuildAccept(&signaling.AcceptParams{
+-		CallID: callID, To: to, CallCreator: creator,
+-		AudioRates: []string{"16000"},
+-		Metadata:   waBinary.Attrs{"peer_abtest_bucket_id_list": "125208,94276"},
+-		Video:      isVideo,
+-	})
++	accept := signaling.BuildAccept(acceptParamsFor(callID, to, creator, isVideo, wire))
+ 	accept.Attrs["id"] = e.acceptRequestID()
+ 	// transmitCallNode is whatsmeow's SendNode (newEngine), the same call as before,
+ 	// through the engine's seam so a test can see the accept.
+@@ -935,7 +942,7 @@ func (e *engine) sendAccept(callID string, to, creator types.JID) {
+ 		e.c.log.Error().Err(err).Str("call_id", callID).Msg("send accept failed")
+ 		return
+ 	}
+-	e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Msg("accepted (after mute_v2)")
++	e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Str("audio_codec", wire.String()).Msg("accepted (after mute_v2)")
+ 
+ 	// The accept is on the wire; release any camera toggle that arrived early.
+ 	e.mu.Lock()
+@@ -961,6 +968,25 @@ func (e *engine) sendAccept(callID string, to, creator types.JID) {
+ 	}
+ }
+ 
++// acceptParamsFor is the callee <accept>. The MLow accept carries no capability, as
++// before ("capability+both-rates fails"; it goes out with one rate). lugwave: an audio
++// call on standard Opus carries the capability without MLow and the voip_settings
++// overlay that moves the peer's decoder off MLow — the capability alone only switches
++// the peer's encoder (whatsapp-rust PR #1050).
++func acceptParamsFor(callID string, to, creator types.JID, video bool, wire AudioCodec) *signaling.AcceptParams {
++	p := &signaling.AcceptParams{
++		CallID: callID, To: to, CallCreator: creator,
++		AudioRates: []string{"16000"},
++		Metadata:   waBinary.Attrs{"peer_abtest_bucket_id_list": "125208,94276"},
++		Video:      video,
++	}
++	if wire == AudioCodecOpus && !video {
++		p.Capability = append([]byte(nil), signaling.CapabilityStandardOpusOffer...)
++		p.VoipSettings = append([]byte(nil), signaling.StandardOpusVoipSettings...)
++	}
++	return p
++}
++
+ // reject declines an inbound call.
+ func (e *engine) reject(c *Call) error {
+ 	m := e.lookup(c.id)
+diff --git a/engine_media.go b/engine_media.go
+index 98d06db..0d98247 100644
+--- a/engine_media.go
++++ b/engine_media.go
+@@ -15,7 +15,6 @@ import (
+ 	"time"
+ 
+ 	"github.com/purpshell/meowcaller/diag"
+-	"github.com/purpshell/meowcaller/mlow"
+ 	"github.com/purpshell/meowcaller/relay"
+ 	"github.com/purpshell/meowcaller/rtp"
+ 	"github.com/purpshell/meowcaller/srtp"
+@@ -293,9 +292,14 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 	var txHold <-chan struct{}
+ 	earlyMode := EarlyMediaHoldAudio
+ 	var offerAt time.Time
++	wire := AudioCodecMlow
+ 	if mm := e.calls[callID]; mm != nil {
+ 		isGroup = mm.group
+ 		earlyMode, offerAt = mm.earlyMode, mm.offerAt
++		// lugwave: a group call always stays on MLow (WithAudioCodec).
++		if !mm.group {
++			wire = mm.wire
++		}
+ 		if mm.txRelease != nil && !mm.txReleased {
+ 			txHold = mm.txRelease
+ 		}
+@@ -344,7 +348,11 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 		"participant_id": selfParticipantID,
+ 	})
+ 
+-	enc := mlow.NewMlowEncoder(mlow.WithLogger(log))
++	enc, err := newAudioEncoder(wire, log)
++	if err != nil {
++		return err
++	}
++	log.Info().Str("call_id", callID).Str("audio_codec", wire.String()).Msg("media audio codec")
+ 	e.mu.Lock()
+ 	m := e.calls[callID]
+ 	audioReceivers := (*participantReceiveRegistry)(nil)
+@@ -360,9 +368,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 			callKey,
+ 			selfLID,
+ 			peerLID,
+-			func() participantAudioDecoder {
+-				return mlow.NewMlowDecoder(mlow.WithLogger(log))
+-			},
++			newAudioDecoderFactory(wire, log),
+ 			WithLogger(log),
+ 		)
+ 		if err != nil {
+diff --git a/go.mod b/go.mod
+index 7178e9b..246544f 100644
+--- a/go.mod
++++ b/go.mod
+@@ -10,6 +10,7 @@ require (
+ 	github.com/pion/opus v0.1.0
+ 	github.com/pion/sctp v1.9.4
+ 	github.com/rs/zerolog v1.35.1
++	github.com/thesyncim/gopus v0.1.1
+ 	go.mau.fi/whatsmeow v0.0.0-20261017175727-b2b1e71d45e2
+ 	google.golang.org/protobuf v1.36.12
+ )
+diff --git a/go.sum b/go.sum
+index 38a949e..6a8254f 100644
+--- a/go.sum
++++ b/go.sum
+@@ -43,6 +43,8 @@ github.com/sergi/go-diff v1.3.1 h1:xkr+Oxo4BOQKmkn/B9eMK0g5Kg/983T9DqqPHwYqD+8=
+ github.com/sergi/go-diff v1.3.1/go.mod h1:aMJSSKb2lpPvRNec0+w3fl7LP9IOFzdc9Pa4NFbPK1I=
+ github.com/stretchr/testify v1.12.0 h1:K6Mr6jO9JICuend/5xzTM03ydSV3vdNRYAdPSukj8uI=
+ github.com/stretchr/testify v1.12.0/go.mod h1:bOYBZb5qJ00vPzWfIqBUZPaxK8jWiXc6d3ErP4Ca9Gw=
++github.com/thesyncim/gopus v0.1.1 h1:SM58S7VZGnEZ3ZR0pX5AoC33//LBxJhKkvm15MbBmik=
++github.com/thesyncim/gopus v0.1.1/go.mod h1:orRqwrGs5gqYRRnhqwI0Y3liqQTeDkreUpra+Kv9bQc=
+ github.com/vektah/gqlparser/v2 v2.5.27 h1:RHPD3JOplpk5mP5JGX8RKZkt2/Vwj/PZv0HxTdwFp0s=
+ github.com/vektah/gqlparser/v2 v2.5.27/go.mod h1:D1/VCZtV3LPnQrcPBeR/q5jkSQIPti0uYCP/RI0gIeo=
+ go.mau.fi/libsignal v0.2.2 h1:QV+XdzQkm3x3aSG7FcqfGSZuFXz83pRZPBFaPygHbOU=
+diff --git a/logging.go b/logging.go
+index 9745d26..81971d2 100644
+--- a/logging.go
++++ b/logging.go
+@@ -18,6 +18,8 @@ type config struct {
+ 	offerGate func(Offer) bool
+ 
+ 	earlyMedia func(Offer) EarlyMediaMode
++
++	audioCodec func(AudioCodecRequest) AudioCodec
+ }
+ 
+ func resolveConfig(opts []Option) config {
+diff --git a/opus_codec.go b/opus_codec.go
+new file mode 100644
+index 0000000..a8debd8
+--- /dev/null
++++ b/opus_codec.go
+@@ -0,0 +1,123 @@
++package meowcaller
++
++import (
++	"fmt"
++
++	"github.com/rs/zerolog"
++	"github.com/thesyncim/gopus"
++
++	"github.com/purpshell/meowcaller/mlow"
++)
++
++// lugwave: the per-call audio codec of the 1:1 media loop. MLow stays the default;
++// standard Opus (WithAudioCodec) uses gopus, pure Go like the MLow port. The RTP side
++// does not change: standard Opus rides the same PT 120, 16 kHz clock and 60 ms
++// cadence (FrameSamples), so RTP timestamps and the playout buffer keep their math.
++
++// audioFrameEncoder turns one FrameSamples PCM frame into one RTP payload.
++type audioFrameEncoder interface {
++	Encode([]float32) ([]byte, error)
++}
++
++// opusBitrate is wideband voice: 60 ms packets of ~190–200 bytes, close to MLow's
++// size on the wire.
++const opusBitrate = 24000
++
++// opusMaxPacketSamples is the longest Opus packet (120 ms) at SampleRate. WhatsApp
++// Desktop is known to send 120 ms frames (whatsapp-rust issue #1105).
++const opusMaxPacketSamples = SampleRate * 120 / 1000
++
++type opusFrameEncoder struct {
++	enc *gopus.Encoder
++	buf []byte
++}
++
++func newOpusFrameEncoder() (*opusFrameEncoder, error) {
++	enc, err := gopus.NewEncoder(gopus.EncoderConfig{
++		SampleRate:  SampleRate,
++		Channels:    1,
++		Application: gopus.ApplicationVoIP,
++	})
++	if err != nil {
++		return nil, fmt.Errorf("meowcaller: opus encoder: %w", err)
++	}
++	if err := enc.SetFrameSize(FrameSamples); err != nil {
++		return nil, fmt.Errorf("meowcaller: opus frame size: %w", err)
++	}
++	if err := enc.SetBitrate(opusBitrate); err != nil {
++		return nil, fmt.Errorf("meowcaller: opus bitrate: %w", err)
++	}
++	return &opusFrameEncoder{enc: enc, buf: make([]byte, 1500)}, nil
++}
++
++// Encode returns a fresh slice: the caller may hold the payload after the next call.
++func (o *opusFrameEncoder) Encode(pcm []float32) ([]byte, error) {
++	if len(pcm) != FrameSamples {
++		return nil, fmt.Errorf("meowcaller: opus encode: %d samples, want %d", len(pcm), FrameSamples)
++	}
++	n, err := o.enc.Encode(pcm, o.buf)
++	if err != nil {
++		return nil, fmt.Errorf("meowcaller: opus encode: %w", err)
++	}
++	return append([]byte(nil), o.buf[:n]...), nil
++}
++
++type opusFrameDecoder struct {
++	dec    *gopus.Decoder
++	pcm    []float32
++	log    zerolog.Logger
++	failed uint32
++}
++
++func newOpusFrameDecoder(log zerolog.Logger) (*opusFrameDecoder, error) {
++	dec, err := gopus.NewDecoder(gopus.DefaultDecoderConfig(SampleRate, 1))
++	if err != nil {
++		return nil, fmt.Errorf("meowcaller: opus decoder: %w", err)
++	}
++	return &opusFrameDecoder{dec: dec, pcm: make([]float32, opusMaxPacketSamples), log: log}, nil
++}
++
++// Decode never fails, like the MLow decoder: a payload the codec refuses becomes one
++// frame of silence, so the playout clock keeps moving.
++func (o *opusFrameDecoder) Decode(payload []byte) []float32 {
++	if len(payload) == 0 {
++		return make([]float32, FrameSamples)
++	}
++	n, err := o.dec.Decode(payload, o.pcm)
++	if err != nil || n <= 0 {
++		o.failed++
++		if o.failed == 1 || o.failed%100 == 0 {
++			o.log.Warn().Err(err).Uint32("failed", o.failed).Int("bytes", len(payload)).
++				Uint8("toc_byte", payload[0]).Msg("opus decode failed; emitting silence")
++		}
++		return make([]float32, FrameSamples)
++	}
++	return append([]float32(nil), o.pcm[:n]...)
++}
++
++// newAudioEncoder is the 1:1 media loop's encoder for codec.
++func newAudioEncoder(codec AudioCodec, log zerolog.Logger) (audioFrameEncoder, error) {
++	if codec == AudioCodecOpus {
++		return newOpusFrameEncoder()
++	}
++	return mlow.NewMlowEncoder(mlow.WithLogger(log)), nil
++}
++
++// newAudioDecoderFactory is the 1:1 media loop's decoder factory for codec. If an
++// Opus decoder cannot be built (it allocates nothing that can fail today) the
++// factory falls back to MLow and says so: a silent call is worse than a logged one.
++func newAudioDecoderFactory(codec AudioCodec, log zerolog.Logger) func() participantAudioDecoder {
++	if codec == AudioCodecOpus {
++		return func() participantAudioDecoder {
++			dec, err := newOpusFrameDecoder(log)
++			if err != nil {
++				log.Error().Err(err).Msg("opus decoder unavailable; decoding MLow")
++				return mlow.NewMlowDecoder(mlow.WithLogger(log))
++			}
++			return dec
++		}
++	}
++	return func() participantAudioDecoder {
++		return mlow.NewMlowDecoder(mlow.WithLogger(log))
++	}
++}
+diff --git a/opus_codec_test.go b/opus_codec_test.go
+new file mode 100644
+index 0000000..5d41f93
+--- /dev/null
++++ b/opus_codec_test.go
+@@ -0,0 +1,279 @@
++package meowcaller
++
++import (
++	"bytes"
++	"context"
++	"math"
++	"testing"
++	"time"
++
++	"github.com/rs/zerolog"
++	waBinary "go.mau.fi/whatsmeow/binary"
++
++	"github.com/purpshell/meowcaller/mlow"
++	"github.com/purpshell/meowcaller/rtp"
++	"github.com/purpshell/meowcaller/signaling"
++)
++
++func speechFrame(phase *float64) []float32 {
++	pcm := make([]float32, FrameSamples)
++	step := 2 * math.Pi * 140 / SampleRate
++	for i := range pcm {
++		v := 0.4*math.Sin(*phase) + 0.2*math.Sin(2**phase) + 0.1*math.Sin(3**phase)
++		pcm[i] = float32(v)
++		*phase += step
++	}
++	return pcm
++}
++
++func rms(pcm []float32) float64 {
++	var s float64
++	for _, v := range pcm {
++		s += float64(v) * float64(v)
++	}
++	return math.Sqrt(s / float64(len(pcm)))
++}
++
++// Opus frames go out at the MLow cadence (60 ms) and come back as audio.
++func TestOpusFrameCodecRoundTrip(t *testing.T) {
++	enc, err := newOpusFrameEncoder()
++	if err != nil {
++		t.Fatal(err)
++	}
++	dec, err := newOpusFrameDecoder(zerolog.Nop())
++	if err != nil {
++		t.Fatal(err)
++	}
++	phase := 0.0
++	var last []float32
++	for i := 0; i < 10; i++ {
++		payload, err := enc.Encode(speechFrame(&phase))
++		if err != nil {
++			t.Fatalf("frame %d: %v", i, err)
++		}
++		if len(payload) < 20 || len(payload) > 400 {
++			t.Fatalf("frame %d: %d bytes", i, len(payload))
++		}
++		// A standard-Opus speech packet must not look like DTX or priming to the RTP
++		// layer: that would change its header and marker.
++		if rtp.IsOpusDtxPayload(payload) || rtp.IsOpusPrimingPayload(payload) {
++			t.Fatalf("frame %d: TOC 0x%02x classified as DTX/priming", i, payload[0])
++		}
++		// TOC duration: 60 ms in one packet (config bits 0..1 of a SILK WB/NB/MB config).
++		pcm := dec.Decode(payload)
++		if len(pcm) != FrameSamples {
++			t.Fatalf("frame %d: decoded %d samples, want %d", i, len(pcm), FrameSamples)
++		}
++		last = pcm
++	}
++	if r := rms(last); r < 0.05 {
++		t.Fatalf("decoded audio rms %.4f: near silence", r)
++	}
++}
++
++func TestOpusFrameEncoderReturnsFreshSlices(t *testing.T) {
++	enc, err := newOpusFrameEncoder()
++	if err != nil {
++		t.Fatal(err)
++	}
++	phase := 0.0
++	a, _ := enc.Encode(speechFrame(&phase))
++	keep := append([]byte(nil), a...)
++	if _, err := enc.Encode(speechFrame(&phase)); err != nil {
++		t.Fatal(err)
++	}
++	if !bytes.Equal(a, keep) {
++		t.Fatal("the next Encode overwrote a payload already handed out")
++	}
++	if _, err := enc.Encode(make([]float32, 320)); err == nil {
++		t.Fatal("a short frame must be refused, not padded")
++	}
++}
++
++// Garbage, empty and 120 ms packets keep the playout clock moving.
++func TestOpusFrameDecoderNeverFails(t *testing.T) {
++	dec, err := newOpusFrameDecoder(zerolog.Nop())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if n := len(dec.Decode(nil)); n != FrameSamples {
++		t.Fatalf("empty: %d samples", n)
++	}
++	if n := len(dec.Decode([]byte{0xff, 0xff, 0xff})); n == 0 {
++		t.Fatal("garbage: no samples")
++	}
++	// Two 60 ms frames in one code-1 packet = 120 ms (what WhatsApp Desktop sends).
++	enc, _ := newOpusFrameEncoder()
++	phase := 0.0
++	p, _ := enc.Encode(speechFrame(&phase))
++	if p[0]&0x03 != 0 {
++		t.Skipf("encoder emitted a code %d packet; the 120 ms case needs code 0", p[0]&0x03)
++	}
++	body := p[1:]
++	twice := append([]byte{p[0] | 0x01}, append(append([]byte(nil), body...), body...)...)
++	if n := len(dec.Decode(twice)); n != 2*FrameSamples {
++		t.Fatalf("120 ms packet: %d samples, want %d", n, 2*FrameSamples)
++	}
++}
++
++func TestAudioCodecFactories(t *testing.T) {
++	enc, err := newAudioEncoder(AudioCodecMlow, zerolog.Nop())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := enc.(*mlow.MlowEncoder); !ok {
++		t.Fatalf("mlow encoder is %T", enc)
++	}
++	enc, err = newAudioEncoder(AudioCodecOpus, zerolog.Nop())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := enc.(*opusFrameEncoder); !ok {
++		t.Fatalf("opus encoder is %T", enc)
++	}
++	if _, ok := newAudioDecoderFactory(AudioCodecMlow, zerolog.Nop())().(*mlow.MlowDecoder); !ok {
++		t.Fatal("mlow decoder factory")
++	}
++	if _, ok := newAudioDecoderFactory(AudioCodecOpus, zerolog.Nop())().(*opusFrameDecoder); !ok {
++		t.Fatal("opus decoder factory")
++	}
++}
++
++func TestWireCodecFor(t *testing.T) {
++	var eng *engine
++	if eng.wireCodecFor(AudioCodecRequest{}, false) != AudioCodecMlow {
++		t.Fatal("nil engine: MLow")
++	}
++	c := &Client{}
++	c.eng = newEngine(c)
++	if c.eng.wireCodecFor(AudioCodecRequest{}, false) != AudioCodecMlow {
++		t.Fatal("no option: MLow")
++	}
++	var seen AudioCodecRequest
++	c.audioCodec = func(r AudioCodecRequest) AudioCodec { seen = r; return AudioCodecOpus }
++	req := AudioCodecRequest{CallID: "CID", Peer: peerJID(), Outbound: true}
++	if c.eng.wireCodecFor(req, false) != AudioCodecOpus || seen != req {
++		t.Fatalf("option asked with %+v", seen)
++	}
++	if c.eng.wireCodecFor(req, true) != AudioCodecMlow {
++		t.Fatal("video: MLow, whatever the option says")
++	}
++	c.audioCodec = func(AudioCodecRequest) AudioCodec { return AudioCodec(42) }
++	if c.eng.wireCodecFor(req, false) != AudioCodecMlow {
++		t.Fatal("unknown codec: MLow")
++	}
++	if WithAudioCodec(nil) == nil {
++		t.Fatal("option")
++	}
++	cfg := resolveConfig([]Option{WithAudioCodec(func(AudioCodecRequest) AudioCodec { return AudioCodecOpus })})
++	if cfg.audioCodec == nil {
++		t.Fatal("WithAudioCodec not stored")
++	}
++}
++
++func actionChild(t *testing.T, call waBinary.Node, tag string) (waBinary.Node, bool) {
++	t.Helper()
++	action := call.GetChildren()[0]
++	for _, c := range action.GetChildren() {
++		if c.Tag == tag {
++			return c, true
++		}
++	}
++	return waBinary.Node{}, false
++}
++
++func TestPreacceptForCodec(t *testing.T) {
++	for _, c := range []struct {
++		name  string
++		video bool
++		wire  AudioCodec
++		want  []byte
++	}{
++		{"mlow audio", false, AudioCodecMlow, signaling.CapabilityPreaccept},
++		{"opus audio", false, AudioCodecOpus, signaling.CapabilityStandardOpusPreaccept},
++		{"mlow video", true, AudioCodecMlow, signaling.CapabilityOffer},
++		{"opus asked on video stays mlow", true, AudioCodecOpus, signaling.CapabilityOffer},
++	} {
++		n := buildPreacceptFor("CID", peerJID(), creatorJID(), "WID", c.video, c.wire)
++		capNode, ok := actionChild(t, n, "capability")
++		if !ok || !bytes.Equal(capNode.Content.([]byte), c.want) {
++			t.Errorf("%s: capability % x, want % x", c.name, capNode.Content, c.want)
++		}
++		if _, hasVideo := actionChild(t, n, "video"); hasVideo != c.video {
++			t.Errorf("%s: <video> present=%v", c.name, hasVideo)
++		}
++	}
++}
++
++// The accept that goes out on mute_v2 follows the call's codec.
++func TestAcceptForCodec(t *testing.T) {
++	for _, wire := range []AudioCodec{AudioCodecMlow, AudioCodecOpus} {
++		eng, call, _ := testEngineWithIncomingCall()
++		eng.calls["CID"].wire = wire
++		var sent []waBinary.Node
++		eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
++			sent = append(sent, node)
++			return nil
++		}
++		if err := eng.answer(call); err != nil {
++			t.Fatalf("%s: answer: %v", wire, err)
++		}
++		eng.onCallRaw(muteV2Node())
++		var accept *waBinary.Node
++		for i := range sent {
++			if _, ok := actionChildTag(sent[i], "accept"); ok {
++				accept = &sent[i]
++			}
++		}
++		if accept == nil {
++			t.Fatalf("%s: no accept sent", wire)
++		}
++		capNode, hasCap := actionChild(t, *accept, "capability")
++		vs, hasVS := actionChild(t, *accept, "voip_settings")
++		switch wire {
++		case AudioCodecMlow:
++			if hasCap || hasVS {
++				t.Fatalf("mlow accept changed: capability=%v voip_settings=%v", hasCap, hasVS)
++			}
++		case AudioCodecOpus:
++			if !hasCap || !bytes.Equal(capNode.Content.([]byte), signaling.CapabilityStandardOpusOffer) {
++				t.Fatalf("opus accept capability % x", capNode.Content)
++			}
++			if !hasVS || vs.Attrs["uncompressed"] != "1" || !bytes.Equal(vs.Content.([]byte), signaling.StandardOpusVoipSettings) {
++				t.Fatalf("opus accept voip_settings %v %s", vs.Attrs, vs.Content)
++			}
++			// The server's parser and ours agree on what the overlay selects.
++			parsed, err := signaling.ParseVoipSettings(vs.Content.([]byte))
++			if err != nil || selectAudioCodec(parsed) != AudioCodecOpus {
++				t.Fatalf("overlay parses to %+v (%v)", parsed, err)
++			}
++		}
++	}
++}
++
++func actionChildTag(call waBinary.Node, tag string) (waBinary.Node, bool) {
++	kids := call.GetChildren()
++	if len(kids) == 0 || kids[0].Tag != tag {
++		return waBinary.Node{}, false
++	}
++	return kids[0], true
++}
++
++// A 1:1 call on Opus brings media up over a local relay and sends audio RTP, like the
++// MLow one (the fake relay speaks the same transport stack as WhatsApp's).
++func TestOpusCallSendsAudioRTP(t *testing.T) {
++	t.Parallel()
++	fr := startFakeRelay(t)
++	stop := make(chan struct{})
++	defer close(stop)
++	tl := tallyRelay(fr, stop)
++	eng, _ := earlyMediaEngine(t, fr, EarlyMediaFull)
++	eng.calls["CID"].wire = AudioCodecOpus
++
++	eng.maybeStartMedia("CID")
++	time.Sleep(1500 * time.Millisecond)
++	_, rtpCount, _ := tl.snapshot()
++	if rtpCount < 5 {
++		t.Fatalf("audio RTP sent = %d in 1.5 s on Opus, want the 60 ms cadence", rtpCount)
++	}
++}
+diff --git a/signaling/standard_opus.go b/signaling/standard_opus.go
+new file mode 100644
+index 0000000..5c9ab4f
+--- /dev/null
++++ b/signaling/standard_opus.go
+@@ -0,0 +1,81 @@
++package signaling
++
++import (
++	"github.com/rs/zerolog"
++	waBinary "go.mau.fi/whatsmeow/binary"
++	"go.mau.fi/whatsmeow/types"
++)
++
++// lugwave: standard (native) Opus negotiation for 1:1 audio calls.
++//
++// WhatsApp gates MLow on capability index 31 (use_mlow_codec_v1). The official client
++// keeps MLow only when the local device AND every peer announce that index, so a client
++// that clears it moves the whole call onto standard Opus: PT 120, a 16 kHz RTP clock and
++// 60 ms packets, the same RTP framing MLow uses. Clearing the bit only switches the
++// peer's ENCODER, though; an Android peer keeps decoding MLow until the <accept> also
++// carries the voip_settings overlay below.
++//
++// Reference (MIT, read only, never a dependency): oxidezap/whatsapp-rust,
++// wacore/src/stanza/call.rs (CAPABILITY_INDEX_MLOW_V1, without_mlow_capability,
++// standard_opus_voip_settings) and voip_control/signaling_plan.rs
++// (build_answer_signaling), validated there with a live Android call (PR #1050).
++
++// CapabilityIndexMlowV1 is the capability index the client consults for
++// use_mlow_codec_v1.
++const CapabilityIndexMlowV1 = 31
++
++// capabilityHeaderLen is the [version][len] header ahead of the bitmask.
++const capabilityHeaderLen = 2
++
++// WithoutMlowCapability returns a copy of a ver=1 capability blob with index 31
++// cleared: byte 2+31/8 of the blob, bit 1<<(31%8). The input is not modified.
++func WithoutMlowCapability(capability []byte) []byte {
++	out := append([]byte(nil), capability...)
++	i := capabilityHeaderLen + CapabilityIndexMlowV1/8
++	if i < len(out) {
++		out[i] &^= 1 << (CapabilityIndexMlowV1 % 8)
++	}
++	return out
++}
++
++// CapabilityHasMlow reports whether a ver=1 capability blob announces index 31. A
++// blob too short to carry it does not announce it.
++func CapabilityHasMlow(capability []byte) bool {
++	i := capabilityHeaderLen + CapabilityIndexMlowV1/8
++	if len(capability) <= i || capability[0] != 1 || int(capability[1]) < CapabilityIndexMlowV1/8+1 {
++		return false
++	}
++	return capability[i]&(1<<(CapabilityIndexMlowV1%8)) != 0
++}
++
++// CapabilityStandardOpusOffer is CapabilityOffer without MLow, for an audio <offer>
++// and <accept> that select standard Opus.
++var CapabilityStandardOpusOffer = WithoutMlowCapability(CapabilityOffer)
++
++// CapabilityStandardOpusPreaccept is CapabilityPreaccept without MLow, for an audio
++// <preaccept> that selects standard Opus.
++var CapabilityStandardOpusPreaccept = WithoutMlowCapability(CapabilityPreaccept)
++
++// StandardOpusVoipSettings is the <voip_settings uncompressed="1"> overlay an audio
++// <accept> carries to move the peer's DECODER off MLow, on the PT 120 / 16 kHz clock
++// profile. Android overlays these fields on its own defaults.
++var StandardOpusVoipSettings = []byte(`{"encode":{"use_mlow_codec_v1":"false"},"options":{"enable_48khz_rtp_clock":"false"}}`)
++
++// BuildPreacceptWithCapability is BuildPreaccept with the capability blob chosen by
++// the caller (for example CapabilityStandardOpusPreaccept).
++func BuildPreacceptWithCapability(callID string, to, callCreator types.JID, wrapperID string, audioRates []string, video bool, capability []byte, log ...zerolog.Logger) waBinary.Node {
++	node := BuildPreaccept(callID, to, callCreator, wrapperID, audioRates, video, log...)
++	if len(node.GetChildren()) == 0 {
++		return node
++	}
++	action := node.GetChildren()[0]
++	kids := action.GetChildren()
++	for i := range kids {
++		if kids[i].Tag == "capability" {
++			kids[i].Content = append([]byte(nil), capability...)
++		}
++	}
++	action.Content = kids
++	node.Content = []waBinary.Node{action}
++	return node
++}
+diff --git a/signaling/standard_opus_test.go b/signaling/standard_opus_test.go
+new file mode 100644
+index 0000000..17eec51
+--- /dev/null
++++ b/signaling/standard_opus_test.go
+@@ -0,0 +1,67 @@
++package signaling
++
++import (
++	"bytes"
++	"testing"
++)
++
++// The blobs whatsapp-rust derives with without_mlow_capability (call.rs): only byte 5
++// changes, 0xbb -> 0x3b.
++func TestStandardOpusCapabilities(t *testing.T) {
++	wantOffer := []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0x3b, 0x13}
++	wantPre := []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0x3b, 0x07}
++	if !bytes.Equal(CapabilityStandardOpusOffer, wantOffer) {
++		t.Fatalf("offer % x, want % x", CapabilityStandardOpusOffer, wantOffer)
++	}
++	if !bytes.Equal(CapabilityStandardOpusPreaccept, wantPre) {
++		t.Fatalf("preaccept % x, want % x", CapabilityStandardOpusPreaccept, wantPre)
++	}
++	// The MLow blobs are untouched (WithoutMlowCapability copies).
++	if CapabilityOffer[5] != 0xbb || CapabilityPreaccept[5] != 0xbb {
++		t.Fatalf("MLow blobs were modified: % x / % x", CapabilityOffer, CapabilityPreaccept)
++	}
++}
++
++func TestCapabilityHasMlow(t *testing.T) {
++	cases := []struct {
++		name string
++		blob []byte
++		want bool
++	}{
++		{"offer", CapabilityOffer, true},
++		{"preaccept", CapabilityPreaccept, true},
++		{"video offer", CapabilityVideoOffer, true},
++		{"standard opus offer", CapabilityStandardOpusOffer, false},
++		{"standard opus preaccept", CapabilityStandardOpusPreaccept, false},
++		{"empty", nil, false},
++		{"truncated", []byte{0x01, 0x05, 0xf7}, false},
++		{"other version", []byte{0x00, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x13}, false},
++		{"length short of index 31", []byte{0x01, 0x03, 0xf7, 0x09, 0xe0, 0xbb}, false},
++	}
++	for _, c := range cases {
++		if got := CapabilityHasMlow(c.blob); got != c.want {
++			t.Errorf("%s: CapabilityHasMlow(% x) = %v, want %v", c.name, c.blob, got, c.want)
++		}
++	}
++}
++
++func TestBuildPreacceptWithCapability(t *testing.T) {
++	n := BuildPreacceptWithCapability("CID", peerJID(), creatorJID(), "WID", []string{"16000"}, false, CapabilityStandardOpusPreaccept)
++	plain := BuildPreaccept("CID", peerJID(), creatorJID(), "WID", []string{"16000"}, false)
++	if got, want := childTags(t, n), childTags(t, plain); len(got) != len(want) {
++		t.Fatalf("children %v, want %v (only the blob may change)", got, want)
++	}
++	action := contentNodes(t, n)[0]
++	capNode, ok := getChild(t, action, "capability")
++	if !ok {
++		t.Fatal("no <capability>")
++	}
++	if capNode.Attrs["ver"] != "1" || !bytes.Equal(capNode.Content.([]byte), CapabilityStandardOpusPreaccept) {
++		t.Fatalf("capability ver=%v % x", capNode.Attrs["ver"], capNode.Content)
++	}
++	// The default builder still sends the MLow blob.
++	plainCap, _ := getChild(t, contentNodes(t, plain)[0], "capability")
++	if !bytes.Equal(plainCap.Content.([]byte), CapabilityPreaccept) {
++		t.Fatalf("default preaccept capability % x", plainCap.Content)
++	}
++}
+-- 
+2.43.0
+
