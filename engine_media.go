@@ -246,6 +246,19 @@ func (e *engine) connectOneRelay(ctx context.Context, rd *relayData, ep *relayEn
 	return ch, allocate, nil
 }
 
+// closeRelayWhenDone returns the release for ch, to defer: it closes ch once. It
+// also closes ch as soon as ctx ends, so a receive blocked on a relay that went
+// quiet returns instead of holding the call's relay connection open.
+func closeRelayWhenDone(ctx context.Context, ch io.Closer) (release func()) {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/59cb69003f2b08f104786cb2d36c94f59e792eaa/engine_media.go#L312
+	closeOnce := sync.OnceFunc(func() { _ = ch.Close() })
+	stop := context.AfterFunc(ctx, closeOnce)
+	return func() {
+		stop()
+		closeOnce()
+	}
+}
+
 // runMedia runs the per-frame media loop over the relay DataChannel: the Player's frames
 // (or silence) → MLow → E2E-SRTP protect → DataChannel, and DataChannel → classify →
 // unprotect → MLow decode → the Call's sink. A 1 Hz allocate+ping keepalive holds the
@@ -314,7 +327,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err != nil {
 		return err
 	}
-	defer ch.Close()
+	release := closeRelayWhenDone(ctx, ch)
+	defer release()
 	allocateState := newGroupRelayAllocateStateWithHBHFEC(
 		ch.allocs[0],
 		rd.relayKeyASCII,
