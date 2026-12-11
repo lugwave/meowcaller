@@ -1104,11 +1104,16 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 			e.c.log.Debug().Str("call_id", ev.CallID).Str("relay_name", name).Msg("skipping latency response for relay outside the offer")
 			continue
 		}
-		probes = append(probes, rlProbe{
-			latency:   decodeLatency(ag.String("latency")),
+		probe := rlProbe{
+			latency:   decodeLatency(ag.OptionalString("latency")),
 			relayName: name,
 			addr:      nodeBytes(te),
-		})
+		}
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/8896d130600a60dfae25a455e559e46c31358f24/wacore/src/types/relay_latency.rs#L4-L10
+		if x := ag.OptionalString("xlatency"); ag.OptionalString("latency") == "" && x != "" {
+			probe.latency, probe.crossRegion = decodeLatency(x), true
+		}
+		probes = append(probes, probe)
 	}
 	for _, p := range probes {
 		resp := signaling.BuildRelayLatency(&signaling.RelayLatencyParams{
@@ -1118,6 +1123,7 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 			LatencyMs:    p.latency,
 			RelayName:    p.relayName,
 			AddressBytes: p.addr,
+			CrossRegion:  p.crossRegion,
 		})
 		// The same whatsmeow calls as before (nextCallNodeID and
 		// transmitCallNode wrap GenerateMessageID and SendNode), through the
@@ -1338,9 +1344,10 @@ func (e *engine) onReject(ev *events.CallReject) {
 
 // rlProbe is one relay candidate from a relaylatency probe.
 type rlProbe struct {
-	latency   uint32
-	relayName string
-	addr      []byte
+	latency     uint32
+	crossRegion bool
+	relayName   string
+	addr        []byte
 }
 
 // voipSettingsCodec finds the <voip_settings> blob under node (an inbound
