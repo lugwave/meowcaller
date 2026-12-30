@@ -24,7 +24,8 @@ o `main` do upstream com **três camadas** por cima, cada uma em commits própri
    (desde 30/10/2026), o SRTCP de SSRC desconhecido logado em Debug, não
    como falha de autenticação (desde 06/11/2026), e o Opus nativo nas
    chamadas 1:1 de áudio, opcional e desligado por padrão (`WithAudioCodec`,
-   desde 16/11/2026). Não são PRs do upstream — é
+   desde 16/11/2026), e a conexão com o relay que completa depois do fim da
+   chamada ser fechada (desde 30/12/2026). Não são PRs do upstream — é
    lógica escrita por nós, pequena, e a intenção é propô-la lá. **Aqui a
    lógica também muda.**
 
@@ -55,6 +56,9 @@ depois do 0003 porque foram aplicados por cima dele.
 | 4 | [#46](https://github.com/purpshell/meowcaller/pull/46) | engine: an offer gate and an exported hook check | `931b695258ec` | @viktorvillalobos | `0004-upstream-pr46-portao-por-oferta.patch` |
 | 5 | [#47](https://github.com/purpshell/meowcaller/pull/47) | engine: a reject from the account's own device does not end an inbound call | `808116a43280` | @viktorvillalobos | `0005-upstream-pr47-reject-de-outro-aparelho.patch` |
 | 10 | [#50](https://github.com/purpshell/meowcaller/pull/50) | engine: keep an answered inbound call through an error ack on its accept | `b3c338029b5b` | @sanjuniperodee | `0010-upstream-pr50-erro-no-ack-do-accept.patch` |
+| 14 | [#63](https://github.com/purpshell/meowcaller/pull/63) | relay: sign with a cross-region relay's xtoken_id — **já mergeado lá** | `0466cd1cd789` | @purpshell | `0014-upstream-pr63-xtoken-id.patch` |
+| 15 | [#74](https://github.com/purpshell/meowcaller/pull/74), parte do 1º commit | engine: answer relaylatency with the callee's own relay — **já mergeado lá** | `3bce7019ccf4` | @adalenv | `0015-upstream-pr74-xlatency.patch` |
+| 16 | [#74](https://github.com/purpshell/meowcaller/pull/74), 2º commit | engine: close the call's relay connection when its media ends — **já mergeado lá** | `8be1d6ebe833` | @adalenv | `0016-upstream-pr74-fecha-relay.patch` |
 
 ### #26 — liga todos os relays da oferta
 
@@ -157,6 +161,30 @@ primeiros 6 s, e o guarda encerraria uma chamada que pegou — perguntado no PR.
 com chamada pelo QR. O autor validou ao vivo (Android, iPhone e macOS como quem
 liga); o guarda em si, só pelo teste de unidade (`accept_error_ack_test.go`).
 
+### #63 e #74 — trazidos do `main` de lá sem regenerar a base (30/12/2026)
+
+Os dois já estão no `main` do upstream (07/12 e 29/12/2026). Entram aqui como
+patch porque a base ainda é o `c48c3e2`, de 06/09; **saem na próxima
+regeneração**, que já os traz.
+
+- **#63**: o relay de outra região traz o token no `xtoken_id`. A lib lia só o
+  `token_id`, caía no 0 e assinava o allocate com o token de outro relay; o
+  relay recusa com 452, segundo o PR.
+- **#74, `xlatency`**: quem liga mede esse mesmo relay em `xlatency`, e a lib
+  devolvia 0 ms para ele — o melhor da eleição. Somados, os dois podiam levar a
+  chamada para um relay que nos recusou. Agora o valor volta como veio.
+- **#74, fechar o relay**: uma leitura parada num relay quieto segurava a
+  goroutine da mídia e as conexões (uma por relay da oferta) depois do fim da
+  chamada, atendida ou não. Reproduzido aqui com relay local.
+
+**Fica de fora do #74:** responder o `relaylatency` com um único relay, o da
+nossa mídia (com o #26 ligamos todos os da oferta); e encerrar a chamada pelo
+aviso de "já encerrada" em forma de oferta (o CRM já trata esse aviso e encerra
+a mídia com `EndLocal`).
+
+**Sem medição com chamada real**: nunca vimos, nas nossas, um relay de outra
+região na oferta.
+
 ### A medição que justifica carregar os dois (12/10/2026, staging do CRM)
 
 Chamada de voz recebida numa conexão QR, atendida por uma pessoa pela ponte de
@@ -217,9 +245,11 @@ a medição e os riscos.
 | 11 | `recover()` na goroutine do guarda do #50 | Lugwave | `0011-lugwave-recover-guarda-pr50.patch` |
 | 12 | SRTCP de um SSRC fora dos streams da chamada vai para Debug; o Warn fica para HMAC que não confere | Lugwave | `0012-lugwave-srtcp-ssrc-desconhecido.patch` |
 | 13 | Opus nativo nas chamadas 1:1 de áudio (`WithAudioCodec`): capability sem o índice 31, `voip_settings` no `<accept>` e gopus no lugar do MLow | Lugwave | `0013-lugwave-opus-nativo.patch` |
+| 17 | A conexão que completa depois do fim da chamada também fecha; `recover()` no fechamento; fim normal da mídia em Debug | Lugwave | `0017-lugwave-conexao-tardia.patch` |
 
 As seções abaixo até "Por que não adotamos o hypermeow" são do 0003; o 0006, o
-0007, o 0008, o 0009, o 0011, o 0012 e o 0013 estão nas seções seguintes a ele.
+0007, o 0008, o 0009, o 0011, o 0012, o 0013 e o 0017 estão nas seções seguintes
+a ele.
 
 Aplica depois dos dois PRs (mexe no `engine.onAccept` e no `livecall.go`, que
 eles não tocam nesses pontos).
@@ -569,6 +599,25 @@ seja o anúncio do outro lado.
 Sai quando o upstream tiver caminho de mídia Opus (issue #14). Validado com chamada
 real, vale propor lá: o dono já respondeu no #14 que há clientes que rejeitam MLow.
 
+## 0017 — a conexão que completa depois do fim da chamada
+
+Em volta do fechamento do #74 (0016), três pontos:
+
+- a chamada que acaba, ou o prazo de 12 s que vence, enquanto um relay ainda
+  está conectando deixava sem dono a conexão que completasse depois. Agora ela é
+  fechada ao completar;
+- o fechamento pelo fim do contexto roda numa goroutine crua
+  (`context.AfterFunc`): ganha `recover()`, como as do 0006;
+- o laço de mídia agora volta em todo fim de chamada, e `media ended` sairia em
+  Warn em toda chamada normal. Quando a causa é o fim da chamada, a linha é
+  `media stopped with the call`, em Debug.
+
+Testes em `relay_release_test.go`, contra relay local. **Não validado com
+chamada real. Não conferido:** se a conexão a um relay que nunca responde é
+largada em algum momento pelo pion — a lib só deixa de esperar por ela.
+
+**Critério de saída:** quando o upstream fechar a conexão atrasada. Vale propor.
+
 ## Por que não adotamos o hypermeow
 
 Desde 06/09/2026 o meowcaller importa o hypermeow — um fork do whatsmeow, do
@@ -629,7 +678,8 @@ As tags são `lugwave-v0.0.N`, uma por topo que o CRM pinou, em ordem:
 | `lugwave-v0.0.6` | o topo de 23/10/2026 | PR #3646 do CRM (o whatsmeow sobe de 0722 para `b2b1e71`, o `main` de 17/10/2026; nenhum patch muda) |
 | `lugwave-v0.0.7` | o topo de 30/10/2026 | o CRM antes do 0012 (+ #50 e 0011, o ack de erro do `<accept>` na coexistência) |
 | `lugwave-v0.0.8` | o topo de 06/11/2026 | o CRM antes do 0013 (+ 0012, o SRTCP de SSRC desconhecido em Debug) |
-| `lugwave-v0.0.9` | o topo de 16/11/2026 | o CRM a partir deste topo (+ 0013, o Opus nativo por `WithAudioCodec`, desligado por padrão) |
+| `lugwave-v0.0.9` | o topo de 16/11/2026 | a produção até a 1.51.9 (+ 0013, o Opus nativo por `WithAudioCodec`, desligado por padrão) |
+| `lugwave-v0.0.10` | o topo de 30/12/2026 | o CRM a partir deste topo (+ #63 e partes do #74, o relay de outra região e a conexão que fecha com a chamada, e o 0017) |
 
 Fora da sequência, `lugwave-exp-audio-ate-atender-1` segura o topo da branch
 experimental `exp/segurar-audio-ate-atender`, que só a branch homônima do CRM

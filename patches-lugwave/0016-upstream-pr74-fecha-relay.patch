@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: adalenv <adalenvladi@gmail.com>
+Date: Fri, 11 Dec 2026 14:25:00 +0000
+Subject: [PATCH] =?UTF-8?q?upstream=20#74=20(parte):=20a=20conex=C3=A3o=20?=
+ =?UTF-8?q?com=20os=20relays=20fecha=20quando=20a=20chamada=20acaba?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+O runMedia só fechava os relays ao voltar, e uma leitura parada num relay que
+ficou quieto depois do fim da chamada nunca voltava: a goroutine e as conexões
+(uma por relay da oferta) ficavam de pé. Agora elas fecham assim que o contexto
+da mídia termina, uma vez só.
+
+Do PR https://github.com/purpshell/meowcaller/pull/74, mergeado no main de lá
+em 29/12/2026 (commit 8be1d6e).
+
+Port: closeRelayWhenDone fecha o fanout do #26, e não o relayLink de lá, que o
+fork não tem; o teste do relayLink fica de fora com ele.
+---
+ engine_media.go            | 16 +++++++++++-
+ engine_relay_close_test.go | 53 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 68 insertions(+), 1 deletion(-)
+ create mode 100644 engine_relay_close_test.go
+
+diff --git a/engine_media.go b/engine_media.go
+index 0d98247..f5ed72d 100644
+--- a/engine_media.go
++++ b/engine_media.go
+@@ -246,6 +246,19 @@ func (e *engine) connectOneRelay(ctx context.Context, rd *relayData, ep *relayEn
+ 	return ch, allocate, nil
+ }
+ 
++// closeRelayWhenDone returns the release for ch, to defer: it closes ch once. It
++// also closes ch as soon as ctx ends, so a receive blocked on a relay that went
++// quiet returns instead of holding the call's relay connection open.
++func closeRelayWhenDone(ctx context.Context, ch io.Closer) (release func()) {
++	// Source of truth: https://github.com/purpshell/meowcaller/blob/59cb69003f2b08f104786cb2d36c94f59e792eaa/engine_media.go#L312
++	closeOnce := sync.OnceFunc(func() { _ = ch.Close() })
++	stop := context.AfterFunc(ctx, closeOnce)
++	return func() {
++		stop()
++		closeOnce()
++	}
++}
++
+ // runMedia runs the per-frame media loop over the relay DataChannel: the Player's frames
+ // (or silence) → MLow → E2E-SRTP protect → DataChannel, and DataChannel → classify →
+ // unprotect → MLow decode → the Call's sink. A 1 Hz allocate+ping keepalive holds the
+@@ -314,7 +327,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer ch.Close()
++	release := closeRelayWhenDone(ctx, ch)
++	defer release()
+ 	allocateState := newGroupRelayAllocateStateWithHBHFEC(
+ 		ch.allocs[0],
+ 		rd.relayKeyASCII,
+diff --git a/engine_relay_close_test.go b/engine_relay_close_test.go
+new file mode 100644
+index 0000000..f86025d
+--- /dev/null
++++ b/engine_relay_close_test.go
+@@ -0,0 +1,53 @@
++package meowcaller
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++type countingCloser struct{ closes atomic.Int32 }
++
++func (c *countingCloser) Close() error {
++	c.closes.Add(1)
++	return nil
++}
++
++func TestRelayClosesWhenTheCallEnds(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	var ch countingCloser
++	release := closeRelayWhenDone(ctx, &ch)
++	defer release()
++	cancel()
++	deadline := time.Now().Add(time.Second)
++	for ch.closes.Load() == 0 && time.Now().Before(deadline) {
++		time.Sleep(5 * time.Millisecond)
++	}
++	if got := ch.closes.Load(); got != 1 {
++		t.Fatalf("relay closed %d times after the call ended, want 1", got)
++	}
++}
++
++func TestRelayClosesOnceWhenReleasedAfterTheCallEnds(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	var ch countingCloser
++	release := closeRelayWhenDone(ctx, &ch)
++	cancel()
++	time.Sleep(20 * time.Millisecond)
++	release()
++	if got := ch.closes.Load(); got != 1 {
++		t.Fatalf("relay closed %d times, want once", got)
++	}
++}
++
++func TestRelayClosesOnceOnReleaseWhileTheCallLives(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	var ch countingCloser
++	release := closeRelayWhenDone(ctx, &ch)
++	release()
++	if got := ch.closes.Load(); got != 1 {
++		t.Fatalf("relay closed %d times on release, want once", got)
++	}
++}

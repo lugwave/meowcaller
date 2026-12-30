@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: adalenv <adalenvladi@gmail.com>
+Date: Fri, 11 Dec 2026 14:23:20 +0000
+Subject: [PATCH] =?UTF-8?q?upstream=20#74=20(parte):=20a=20lat=C3=AAncia?=
+ =?UTF-8?q?=20do=20relay=20de=20outra=20regi=C3=A3o=20n=C3=A3o=20vira=200?=
+ =?UTF-8?q?=20ms?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Quem liga mede um relay de outra região em xlatency, e não em latency. A lib
+lia só o latency e devolvia 0 ms para ele: o melhor da eleição de relay.
+Agora o valor é lido e devolvido como xlatency.
+
+Do PR https://github.com/purpshell/meowcaller/pull/74, mergeado no main de lá
+em 29/12/2026 (commit 3bce701).
+
+Port: entra só o xlatency. A outra metade do commit, responder com um único
+relay (o da nossa mídia) no lugar do eco, fica de fora: é para quem liga um
+relay só, e com o #26 ligamos todos os da oferta. O teste do eco é nosso,
+sobre o filtro do #26.
+---
+ engine.go                          | 19 ++++++++++-----
+ relay_latency_cross_region_test.go | 37 ++++++++++++++++++++++++++++++
+ signaling/stanza.go                | 14 ++++++++++-
+ signaling/stanza_test.go           | 17 ++++++++++++++
+ 4 files changed, 80 insertions(+), 7 deletions(-)
+ create mode 100644 relay_latency_cross_region_test.go
+
+diff --git a/engine.go b/engine.go
+index 89b94c0..7a9b901 100644
+--- a/engine.go
++++ b/engine.go
+@@ -1104,11 +1104,16 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
+ 			e.c.log.Debug().Str("call_id", ev.CallID).Str("relay_name", name).Msg("skipping latency response for relay outside the offer")
+ 			continue
+ 		}
+-		probes = append(probes, rlProbe{
+-			latency:   decodeLatency(ag.String("latency")),
++		probe := rlProbe{
++			latency:   decodeLatency(ag.OptionalString("latency")),
+ 			relayName: name,
+ 			addr:      nodeBytes(te),
+-		})
++		}
++		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/8896d130600a60dfae25a455e559e46c31358f24/wacore/src/types/relay_latency.rs#L4-L10
++		if x := ag.OptionalString("xlatency"); ag.OptionalString("latency") == "" && x != "" {
++			probe.latency, probe.crossRegion = decodeLatency(x), true
++		}
++		probes = append(probes, probe)
+ 	}
+ 	for _, p := range probes {
+ 		resp := signaling.BuildRelayLatency(&signaling.RelayLatencyParams{
+@@ -1118,6 +1123,7 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
+ 			LatencyMs:    p.latency,
+ 			RelayName:    p.relayName,
+ 			AddressBytes: p.addr,
++			CrossRegion:  p.crossRegion,
+ 		})
+ 		// The same whatsmeow calls as before (nextCallNodeID and
+ 		// transmitCallNode wrap GenerateMessageID and SendNode), through the
+@@ -1338,9 +1344,10 @@ func (e *engine) onReject(ev *events.CallReject) {
+ 
+ // rlProbe is one relay candidate from a relaylatency probe.
+ type rlProbe struct {
+-	latency   uint32
+-	relayName string
+-	addr      []byte
++	latency     uint32
++	crossRegion bool
++	relayName   string
++	addr        []byte
+ }
+ 
+ // voipSettingsCodec finds the <voip_settings> blob under node (an inbound
+diff --git a/relay_latency_cross_region_test.go b/relay_latency_cross_region_test.go
+new file mode 100644
+index 0000000..0bace90
+--- /dev/null
++++ b/relay_latency_cross_region_test.go
+@@ -0,0 +1,37 @@
++package meowcaller
++
++import (
++	"context"
++	"testing"
++
++	"github.com/purpshell/meowcaller/signaling"
++	waBinary "go.mau.fi/whatsmeow/binary"
++)
++
++// An offered cross-region relay is probed with xlatency. Reading only latency
++// answered it as 0 ms, the best relay of the election; it is answered with the
++// caller's own figure, as xlatency.
++func TestRelayLatencyKeepsACrossRegionLatency(t *testing.T) {
++	eng, _, _ := testEngineWithIncomingCall()
++	eng.calls["CID"].relay = &relayData{endpoints: []relayEndpoint{{relayName: "gru1"}, {relayName: "bom5"}}}
++	answered := map[string]waBinary.Attrs{}
++	eng.sendCallNode = func(_ context.Context, n waBinary.Node) error {
++		rl := n.GetChildren()[0]
++		te := rl.GetChildren()[0]
++		answered[te.AttrGetter().String("relay_name")] = te.Attrs
++		return nil
++	}
++
++	ev := relayLatencyEvent("gru1", "bom5")
++	cross := ev.Data.Content.([]waBinary.Node)[1].Attrs
++	delete(cross, "latency")
++	cross["xlatency"] = signaling.EncodeLatency(100)
++	eng.onRelayLatency(ev)
++
++	if got := answered["bom5"]; got["xlatency"] != signaling.EncodeLatency(100) || got["latency"] != nil {
++		t.Errorf("cross-region relay answered as %v, want xlatency=%s only", got, signaling.EncodeLatency(100))
++	}
++	if got := answered["gru1"]; got["latency"] != "33554442" || got["xlatency"] != nil {
++		t.Errorf("same-region relay answered as %v, want latency=33554442 only", got)
++	}
++}
+diff --git a/signaling/stanza.go b/signaling/stanza.go
+index 1cd964c..b814955 100644
+--- a/signaling/stanza.go
++++ b/signaling/stanza.go
+@@ -247,6 +247,8 @@ type RelayLatencyParams struct {
+ 	RelayName    string
+ 	AddressBytes []byte
+ 	Devices      []types.JID // omit for inbound callee
++	// CrossRegion reports the latency as xlatency (a cross-region "xpop" relay).
++	CrossRegion bool
+ }
+ 
+ // BuildRelayLatency builds <relaylatency> with a <te latency relay_name> and an
+@@ -263,7 +265,7 @@ func BuildRelayLatency(p *RelayLatencyParams, log ...zerolog.Logger) waBinary.No
+ 		Msg("building relaylatency stanza")
+ 	children := []waBinary.Node{{
+ 		Tag:     "te",
+-		Attrs:   waBinary.Attrs{"latency": EncodeLatency(p.LatencyMs), "relay_name": p.RelayName},
++		Attrs:   waBinary.Attrs{latencyAttr(p.CrossRegion): EncodeLatency(p.LatencyMs), "relay_name": p.RelayName},
+ 		Content: p.AddressBytes,
+ 	}}
+ 	if len(p.Devices) > 0 {
+@@ -272,6 +274,16 @@ func BuildRelayLatency(p *RelayLatencyParams, log ...zerolog.Logger) waBinary.No
+ 	return callWrap(p.To, nil, offerAction("relaylatency", p.CallID, p.CallCreator, children))
+ }
+ 
++// latencyAttr names a relaylatency te's latency attribute: xlatency for a
++// cross-region relay, latency otherwise.
++func latencyAttr(crossRegion bool) string {
++	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/8896d130600a60dfae25a455e559e46c31358f24/wacore/src/types/relay_latency.rs#L4-L10
++	if crossRegion {
++		return "xlatency"
++	}
++	return "latency"
++}
++
+ // BuildHeartbeat builds <call to={callID}@call id=…><heartbeat …/></call>.
+ func BuildHeartbeat(callID string, callCreator types.JID, wrapperID string, log ...zerolog.Logger) waBinary.Node {
+ 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/stanza.rs#L263-L283
+diff --git a/signaling/stanza_test.go b/signaling/stanza_test.go
+index f52130a..9da6b87 100644
+--- a/signaling/stanza_test.go
++++ b/signaling/stanza_test.go
+@@ -205,3 +205,20 @@ func TestTerminateWithTargets(t *testing.T) {
+ 		t.Error("destination missing")
+ 	}
+ }
++
++func TestRelayLatencyMarksACrossRegionRelay(t *testing.T) {
++	for _, tc := range []struct {
++		cross     bool
++		want, not string
++	}{{true, "xlatency", "latency"}, {false, "latency", "xlatency"}} {
++		n := BuildRelayLatency(&RelayLatencyParams{CallID: "C", RelayName: "prg1c01", LatencyMs: 14, AddressBytes: []byte{192, 0, 2, 1, 0x0d, 0x96}, CrossRegion: tc.cross})
++		rl := n.GetChildren()[0]
++		te := rl.GetChildren()[0]
++		if te.Attrs[tc.want] != EncodeLatency(14) {
++			t.Fatalf("cross=%v: te attrs %v, want %s=%s", tc.cross, te.Attrs, tc.want, EncodeLatency(14))
++		}
++		if _, has := te.Attrs[tc.not]; has {
++			t.Fatalf("cross=%v: te attrs %v also carry %s", tc.cross, te.Attrs, tc.not)
++		}
++	}
++}
