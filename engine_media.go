@@ -103,6 +103,11 @@ func (e *engine) maybeStartMedia(callID string) {
 		defer e.recoverMedia("media", callID)
 		defer clear(callKey)
 		if err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound); err != nil {
+			if mctx.Err() != nil {
+				// lugwave: the call ended and took its media along; not a failure.
+				e.c.log.Debug().Err(err).Str("call_id", callID).Msg("media stopped with the call")
+				return
+			}
 			e.c.log.Warn().Err(err).Str("call_id", callID).Msg("media ended")
 		}
 	}()
@@ -198,6 +203,13 @@ func (e *engine) connectOneRelay(ctx context.Context, rd *relayData, ep *relayEn
 		ch, err := relay.ConnectRelayMedia(addr, relay.WithLogger(log))
 		done <- result{ch, err}
 	}()
+	// lugwave: a connect we stopped waiting for (the call ended, or the timeout)
+	// may still complete; nobody else would close that channel.
+	closeLate := func() {
+		if r := <-done; r.ch != nil {
+			closeRelayWhenDone(context.Background(), r.ch, log)()
+		}
+	}
 	var ch *relay.RelayMediaChannel
 	select {
 	case r := <-done:
@@ -206,8 +218,10 @@ func (e *engine) connectOneRelay(ctx context.Context, rd *relayData, ep *relayEn
 		}
 		ch = r.ch
 	case <-time.After(12 * time.Second):
+		go closeLate()
 		return nil, nil, fmt.Errorf("relay connect timed out (DTLS didn't complete)")
 	case <-ctx.Done():
+		go closeLate()
 		return nil, nil, ctx.Err()
 	}
 	log.Info().Str("relay_name", ep.relayName).Msg("relay DataChannel open")
@@ -249,9 +263,23 @@ func (e *engine) connectOneRelay(ctx context.Context, rd *relayData, ep *relayEn
 // closeRelayWhenDone returns the release for ch, to defer: it closes ch once. It
 // also closes ch as soon as ctx ends, so a receive blocked on a relay that went
 // quiet returns instead of holding the call's relay connection open.
-func closeRelayWhenDone(ctx context.Context, ch io.Closer) (release func()) {
+func closeRelayWhenDone(ctx context.Context, ch io.Closer, logs ...zerolog.Logger) (release func()) {
+	log := zerolog.Nop()
+	if len(logs) > 0 {
+		log = logs[0]
+	}
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/59cb69003f2b08f104786cb2d36c94f59e792eaa/engine_media.go#L312
-	closeOnce := sync.OnceFunc(func() { _ = ch.Close() })
+	closeOnce := sync.OnceFunc(func() {
+		// lugwave: AfterFunc runs this on a bare goroutine; a panic in the
+		// transport stack must not take the process (see panic_guard.go).
+		defer func() {
+			if r := recover(); r != nil {
+				log.Error().Str("panic", fmt.Sprint(r)).Str("stack", string(debug.Stack())).
+					Msg("panic while closing the relay connection recovered")
+			}
+		}()
+		_ = ch.Close()
+	})
 	stop := context.AfterFunc(ctx, closeOnce)
 	return func() {
 		stop()
@@ -327,7 +355,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err != nil {
 		return err
 	}
-	release := closeRelayWhenDone(ctx, ch)
+	release := closeRelayWhenDone(ctx, ch, log)
 	defer release()
 	allocateState := newGroupRelayAllocateStateWithHBHFEC(
 		ch.allocs[0],

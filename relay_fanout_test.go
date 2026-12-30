@@ -36,6 +36,7 @@ type fakeRelay struct {
 	ln    net.Listener
 	ready chan struct{}
 	got   chan []byte
+	gone  chan struct{} // closed when the client's connection ends
 
 	mu    sync.Mutex
 	conn  net.Conn
@@ -55,7 +56,7 @@ func startFakeRelay(t *testing.T) *fakeRelay {
 	}
 	r := &fakeRelay{
 		t: t, ln: ln, addr: ln.Addr().(*net.UDPAddr),
-		ready: make(chan struct{}), got: make(chan []byte, 64),
+		ready: make(chan struct{}), got: make(chan []byte, 64), gone: make(chan struct{}),
 	}
 	go r.serve()
 	t.Cleanup(r.stop)
@@ -89,6 +90,7 @@ func (r *fakeRelay) serve() {
 	for {
 		n, err := dc.Read(buf)
 		if err != nil {
+			close(r.gone)
 			return
 		}
 		r.got <- append([]byte(nil), buf[:n]...)
